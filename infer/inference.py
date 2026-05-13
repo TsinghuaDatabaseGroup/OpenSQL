@@ -9,6 +9,7 @@ import pickle
 import random
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import types
@@ -37,7 +38,6 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from schema_utils import IR2Schema  # noqa: E402
 from value_index.vector_index import ColumnVectorIndex  # noqa: E402
-
 
 # =============================================================================
 # Prompt templates (must stay identical to legacy implementation)
@@ -140,6 +140,7 @@ Generate a response in two parts: a detailed analysis following a strict four-st
 RERANK_RESPONSE_TEMPLATE = "[Correct Group Judgement]\n"
 
 BASE_BENCHMARKS = {"BIRD_dev", "Spider_dev", "Spider_test", "KaggleDBQA", "MIMIC", "science"}
+SPIDER_TEST_SUITE_BENCHMARKS = {"Spider_dev", "Spider_test"}
 
 
 def install_pickle_compat_shims() -> None:
@@ -268,6 +269,8 @@ def get_question(dp: Dict[str, Any]) -> str:
         return dp["question_with_evidence"]
     if "question_refine" in dp:
         return dp["question_refine"]
+    if dp.get("evidence"):
+        return dp["question"] + "\n" + f"(hint: {dp['evidence']})"
     return dp["question"]
 
 
@@ -555,7 +558,7 @@ def run_step0(args: argparse.Namespace) -> List[Dict[str, Any]]:
     prompts_batch: List[str] = []
     for dp in tqdm(full_input_dataset, desc="Step0-Preparing Prompts"):
         question = get_question(dp)
-        input_prompt = SCHEMA_LINK_TEMPLATE.format(schema=dp["dynamic_schema"], question=question)
+        input_prompt = SCHEMA_LINK_TEMPLATE.format(schema=dp["schema"], question=question)
         messages = [{"role": "user", "content": input_prompt}, {"role": "assistant", "content": SCHEMA_LINK_RESPONSE_TEMPLATE}]
         formatted_prompt = tokenizer.apply_chat_template(messages, tokenize=False, continue_final_message=True)
         prompts_batch.append(formatted_prompt)
@@ -751,6 +754,11 @@ def run_step1(args: argparse.Namespace, input_dataset: List[Dict[str, Any]]) -> 
             schema_str = ""
         dp["prepared_schema_str"] = schema_str
 
+    # Fallback: if prepared_schema_str is empty, use the original schema field.
+    for dp in full_input_dataset:
+        if not dp.get("prepared_schema_str"):
+            dp["prepared_schema_str"] = dp.get("schema", "")
+
     step1_output_path = args.output_dir / "step1_output.json"
     dump_json(step1_output_path, full_input_dataset)
     logger.info(f"Step1 finished. Output: {step1_output_path}")
@@ -823,7 +831,7 @@ def run_step2(args: argparse.Namespace, input_dataset: List[Dict[str, Any]]) -> 
             "dp_idx": i,
             "db_id": db_id,
             "type": "gold",
-            "query": dp["query"] if "query" in dp else dp["sql"],
+            "query": dp["query"] if "query" in dp else dp["SQL"],
             "question": question,
         }
 
@@ -912,15 +920,15 @@ def run_step2(args: argparse.Namespace, input_dataset: List[Dict[str, Any]]) -> 
         for dp_idx in candidates:
             dp = dp_info_map[dp_idx]
             db_id = dp["db_id"]
-            if not dp.get("dynamic_schema"):
+            if not dp.get("schema"):
                 blocked_dp.add(dp_idx)
-                logger.warning(f"Step2 fallback skipped for db_id={db_id}: dynamic_schema missing.")
+                logger.warning(f"Step2 fallback skipped for db_id={db_id}: schema missing.")
                 continue
 
             question = get_question(dp)
             for token in CONTROL_TOKENS:
                 controlled_question = f"{token} {question}"
-                prompt = NL2SQL_TEMPLATE.format(schema=dp["dynamic_schema"], question=controlled_question)
+                prompt = NL2SQL_TEMPLATE.format(schema=dp["schema"], question=controlled_question)
                 messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": SQL_RESPONSE_TEMPLATE}]
                 final_prompt = tokenizer.apply_chat_template(messages, tokenize=False, continue_final_message=True)
 
@@ -977,14 +985,14 @@ def run_step2(args: argparse.Namespace, input_dataset: List[Dict[str, Any]]) -> 
         if remaining == 0:
             break
 
-    dp_using_dynamic_schema = {meta["dp_idx"] for meta in request_metadata.values() if meta.get("schema_source") == "dynamic"}
+    dp_using_fallback_schema = {meta["dp_idx"] for meta in request_metadata.values() if meta.get("schema_source") == "dynamic"}
 
     # Aggregate all execution traces per sample.
     aggregated_results: Dict[int, Dict[str, Any]] = {}
     for i, dp in dp_info_map.items():
         dp_copy = {**dp}
-        if i in dp_using_dynamic_schema and dp.get("dynamic_schema"):
-            dp_copy["prepared_schema_str"] = dp["dynamic_schema"]
+        if i in dp_using_fallback_schema and dp.get("schema"):
+            dp_copy["prepared_schema_str"] = dp["schema"]
         aggregated_results[i] = {
             **dp_copy,
             "candidate_sql_sources": {},
@@ -1321,7 +1329,7 @@ def run_step3(args: argparse.Namespace, step2_results: List[Dict[str, Any]]) -> 
         except Exception as exc:
             logger.error(f"Step3 comparison failed for db_id={dp.get('db_id')}: {exc}")
 
-        gold_sql = dp["query"] if "query" in dp else dp["sql"]
+        gold_sql = dp["query"] if "query" in dp else dp["SQL"]
         final_selection_results.append(
             {
                 "db_id": dp["db_id"],
@@ -1362,6 +1370,90 @@ def run_step3(args: argparse.Namespace, step2_results: List[Dict[str, Any]]) -> 
 
 
 # =============================================================================
+# Stage 4: Spider test-suite evaluation
+# =============================================================================
+def resolve_step4_db_dir(db_base_path: Path, benchmark: str) -> Path:
+    """Resolve the database directory expected by Spider test-suite evaluation."""
+    if benchmark == "Spider_dev":
+        return db_base_path / "spider_data" / "database"
+    if benchmark == "Spider_test":
+        return db_base_path / "spider_data" / "test_database"
+    raise ValueError(f"Step4 is unsupported for benchmark: {benchmark}")
+
+
+def build_step4_eval_cmd(gold_file: Path, pred_file: Path, db_dir: Path) -> List[str]:
+    """Build the Spider test-suite evaluation command."""
+    eval_script = (PROJECT_ROOT / "infer" / "test-suite-sql-eval-master" / "evaluation.py").resolve()
+    return [
+        sys.executable,
+        str(eval_script),
+        "--gold",
+        str(gold_file),
+        "--pred",
+        str(pred_file),
+        "--db",
+        str(db_dir),
+        "--etype",
+        "exec",
+    ]
+
+
+def serialize_sql_for_step4(sql: str) -> str:
+    """Flatten SQL into a single line safe for Spider evaluator text files."""
+    return re.sub(r"[\t\r\n]+", " ", str(sql)).strip()
+
+
+def run_step4_spider_eval(args: argparse.Namespace, step3_results: List[Dict[str, Any]]) -> Optional[Path]:
+    """Run Spider official test-suite evaluation after step3."""
+    benchmark = args.evaluation_benchmark
+    if benchmark not in SPIDER_TEST_SUITE_BENCHMARKS:
+        return None
+
+    logger.info("Step4 started: Spider test-suite evaluation.")
+
+    eval_root = (PROJECT_ROOT / "infer" / "test-suite-sql-eval-master").resolve()
+    eval_script = (eval_root / "evaluation.py").resolve()
+    if not eval_script.exists():
+        raise FileNotFoundError(f"Step4 evaluation script not found: {eval_script}")
+
+    db_dir = resolve_step4_db_dir(args.db_base_path, benchmark).resolve()
+    if not db_dir.exists():
+        raise FileNotFoundError(f"Step4 database directory not found: {db_dir}")
+
+    if not step3_results:
+        logger.warning("Step4 skipped because step3 results are empty.")
+        return None
+
+    gold_sql_file = (args.output_dir / f"{benchmark}_gold_sql.txt").resolve()
+    with gold_sql_file.open("w", encoding="utf-8") as f:
+        for item in step3_results:
+            gold_sql = serialize_sql_for_step4(item["gold_sql"])
+            f.write(f"{gold_sql}\t{item['db_id']}\n")
+
+    selected_sql_file = (args.output_dir / f"{benchmark}_selected_sql.txt").resolve()
+    with selected_sql_file.open("w", encoding="utf-8") as f:
+        for item in step3_results:
+            selected_sql = serialize_sql_for_step4(item["selected_sql_after_rerank"])
+            f.write(f"{selected_sql}\n")
+
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    stdout_path = (args.output_dir / f"{benchmark}_eval_no_distinct_{timestamp}.txt").resolve()
+    stderr_path = stdout_path.with_suffix(stdout_path.suffix + ".err")
+    cmd = build_step4_eval_cmd(gold_sql_file, selected_sql_file, db_dir)
+
+    logger.info(f"Step4 db_dir: {db_dir}")
+    logger.info(f"Step4 command: {' '.join(cmd)}")
+    with stdout_path.open("w", encoding="utf-8") as fout, stderr_path.open("w", encoding="utf-8") as ferr:
+        result = subprocess.run(cmd, stdout=fout, stderr=ferr, text=True, cwd=str(eval_root))
+
+    if result.returncode != 0:
+        logger.warning(f"Step4 finished with non-zero exit code {result.returncode}. stderr: {stderr_path}")
+    else:
+        logger.info(f"Step4 finished. Output: {stdout_path}")
+    return stdout_path
+
+
+# =============================================================================
 # Entrypoint
 # =============================================================================
 def main() -> int:
@@ -1377,7 +1469,8 @@ def main() -> int:
     step0_results = run_step0(args)
     step1_results = run_step1(args, step0_results)
     step2_results = run_step2(args, step1_results)
-    run_step3(args, step2_results)
+    step3_results = run_step3(args, step2_results)
+    run_step4_spider_eval(args, step3_results)
 
     logger.success("pipeline completed.")
     return 0
